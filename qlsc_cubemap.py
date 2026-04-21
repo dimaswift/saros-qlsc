@@ -39,7 +39,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from qlsc import QLSC
 from scipy.ndimage import map_coordinates
-from shapely.geometry import MultiPolygon, Polygon
+from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon
 from shapely.geometry import shape as shapely_shape
 
 SIDE_FACES = (1, 2, 3, 4)
@@ -90,13 +90,16 @@ def render_background(
     style: Style,
     feature_resolution: str = "110m",
     eclipse_path: dict | None = None,
+    eclipse_full: bool = False,
 ) -> np.ndarray:
     """Render a global PlateCarree RGB raster of width x (width/2) pixels.
 
     If ``eclipse_path`` is provided the "Path of totality" polygon is baked
     directly into the background. Letting the same bilinear sampler handle the
     overlay avoids the polygon-clipping artifacts that appear when splitting a
-    closed ring across cube faces in face-local space.
+    closed ring across cube faces in face-local space. When ``eclipse_full`` is
+    True, all 12 eclipse features (magnitude lines, partial limits, central
+    path, totality) are drawn instead of only the totality polygon.
     """
     height = width // 2
     dpi = 100
@@ -141,7 +144,7 @@ def render_background(
         ax.add_feature(borders, zorder=5)
 
     if eclipse_path is not None:
-        _add_eclipse_totality(ax, eclipse_path, style)
+        _add_eclipse_features(ax, eclipse_path, style, include_all=eclipse_full)
 
     fig.canvas.draw()
     buf = fig.canvas.buffer_rgba()
@@ -150,55 +153,77 @@ def render_background(
     return arr
 
 
-def _add_eclipse_totality(ax, eclipse_path: dict, style: Style) -> None:
-    """Add the 'Path of totality' MultiPolygon onto a PlateCarree axes."""
+def _add_eclipse_features(
+    ax, eclipse_path: dict, style: Style, include_all: bool = False
+) -> None:
+    """Add eclipse features onto a PlateCarree axes.
+
+    By default only the ``Path of totality`` polygon is drawn (filled +
+    outlined). With ``include_all=True`` every feature is drawn — polygons
+    filled, LineStrings stroked — so magnitude lines, partial-eclipse limits,
+    and the central path are also rendered.
+    """
     from matplotlib.patches import PathPatch
     from matplotlib.path import Path as MplPath
 
     fill = _hex_to_mpl_rgba(style.eclipse_fill, default_alpha=0x88)
     outline = _hex_to_mpl_rgba(style.eclipse_outline, default_alpha=0xFF)
 
-    totality = None
     for feat in eclipse_path.get("features", []):
-        if feat.get("properties", {}).get("name") == "Path of totality":
-            totality = feat
-            break
-    if totality is None:
-        return
-
-    geom = shapely_shape(totality["geometry"])
-    if isinstance(geom, Polygon):
-        polys = [geom]
-    elif isinstance(geom, MultiPolygon):
-        polys = list(geom.geoms)
-    else:
-        return
-
-    for poly in polys:
-        verts: list[tuple[float, float]] = []
-        codes: list[int] = []
-        for ring in [poly.exterior, *poly.interiors]:
-            ring_coords = list(ring.coords)
-            if not ring_coords:
-                continue
-            verts.append(ring_coords[0])
-            codes.append(MplPath.MOVETO)
-            for pt in ring_coords[1:]:
-                verts.append(pt)
-                codes.append(MplPath.LINETO)
-            codes[-1] = MplPath.CLOSEPOLY
-        if not verts:
+        name = feat.get("properties", {}).get("name", "")
+        is_totality = name == "Path of totality"
+        if not include_all and not is_totality:
             continue
-        path = MplPath(verts, codes)
-        patch = PathPatch(
-            path,
-            facecolor=fill,
-            edgecolor=outline,
-            linewidth=style.eclipse_width,
-            transform=ccrs.PlateCarree(),
-            zorder=10,
-        )
-        ax.add_patch(patch)
+
+        try:
+            geom = shapely_shape(feat["geometry"])
+        except Exception:
+            continue
+
+        if isinstance(geom, (Polygon, MultiPolygon)):
+            polys = [geom] if isinstance(geom, Polygon) else list(geom.geoms)
+            for poly in polys:
+                verts: list[tuple[float, float]] = []
+                codes: list[int] = []
+                for ring in [poly.exterior, *poly.interiors]:
+                    ring_coords = list(ring.coords)
+                    if not ring_coords:
+                        continue
+                    verts.append(ring_coords[0])
+                    codes.append(MplPath.MOVETO)
+                    for pt in ring_coords[1:]:
+                        verts.append(pt)
+                        codes.append(MplPath.LINETO)
+                    codes[-1] = MplPath.CLOSEPOLY
+                if not verts:
+                    continue
+                path = MplPath(verts, codes)
+                patch = PathPatch(
+                    path,
+                    facecolor=fill,
+                    edgecolor=outline,
+                    linewidth=style.eclipse_width,
+                    transform=ccrs.PlateCarree(),
+                    zorder=10,
+                )
+                ax.add_patch(patch)
+        elif isinstance(geom, (LineString, MultiLineString)):
+            lines = [geom] if isinstance(geom, LineString) else list(geom.geoms)
+            # central path gets a bolder stroke; other lines slightly thinner
+            is_central = name == "Central path"
+            lw = style.eclipse_width * (1.4 if is_central else 0.7)
+            for line in lines:
+                xs, ys = zip(*line.coords)
+                ax.plot(
+                    xs,
+                    ys,
+                    color=outline,
+                    linewidth=lw,
+                    solid_capstyle="round",
+                    solid_joinstyle="round",
+                    transform=ccrs.PlateCarree(),
+                    zorder=10,
+                )
 
 
 def _hex_to_mpl_rgba(value: str, default_alpha: int = 0xFF) -> tuple[float, float, float, float]:
@@ -263,39 +288,83 @@ def _pixel_from_face_xy(x: float, y: float, resolution: int) -> tuple[float, flo
     return col, row
 
 
+def _project_one(q: QLSC, lon: float, lat: float) -> tuple[int, float, float]:
+    """Project a single (lon, lat) to ``(face, x, y)`` with x, y in [-1, 1]."""
+    ra = lon if lon >= 0 else lon + 360.0
+    res = q.ang2ipix_xy(ra=float(ra), dec=float(lat))
+    return int(res["facenum"]), float(res["x"]) * 2.0, float(res["y"]) * 2.0
+
+
+def _bisect_face_boundary(
+    q: QLSC,
+    lon_a: float,
+    lat_a: float,
+    face_a: int,
+    lon_b: float,
+    lat_b: float,
+    face_b: int,
+    iterations: int = 30,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Bisect the (lon, lat) segment A->B to land close to the face boundary.
+
+    Returns ``((x_a, y_a), (x_b, y_b))``: the face-local projections of a point
+    just inside ``face_a`` and a point just inside ``face_b``, both lying within
+    ~2^-30 degrees of the crossing. Closes the sub-pixel gap that would
+    otherwise appear at cube seams.
+    """
+    for _ in range(iterations):
+        lon_m = 0.5 * (lon_a + lon_b)
+        lat_m = 0.5 * (lat_a + lat_b)
+        f_m, _, _ = _project_one(q, lon_m, lat_m)
+        if f_m == face_a:
+            lon_a, lat_a = lon_m, lat_m
+        elif f_m == face_b:
+            lon_b, lat_b = lon_m, lat_m
+        else:
+            break  # hit a third (corner) face — stop bisection
+    _, xa, ya = _project_one(q, lon_a, lat_a)
+    _, xb, yb = _project_one(q, lon_b, lat_b)
+    return (xa, ya), (xb, yb)
+
+
 def _project_lonlat_to_faces(
     coords: np.ndarray, q: QLSC
 ) -> list[tuple[int, list[tuple[float, float]]]]:
     """Project a polyline in (lon, lat) to per-face local coordinates.
 
-    Splits the polyline into segments whenever the face number changes.
-    Returns a list of ``(face, [(x, y), ...])`` runs. The ``x, y`` are the
-    face-local coordinates in the same convention as :func:`face_xy_grid`
-    (i.e. range [-1, 1], matching :meth:`qlsc.QLSC.xy2ang`). Note that
-    :meth:`qlsc.QLSC.ang2ipix_xy` returns x, y in [-0.5, +0.5]; this function
-    rescales by 2x so both directions share one convention.
-    """
-    lon = coords[:, 0]
-    lat = coords[:, 1]
-    ra = np.where(lon < 0, lon + 360.0, lon)
-    dec = lat
+    Splits the polyline into segments whenever the face number changes and
+    inserts a bisected boundary point on each side of the split, so rendered
+    lines meet exactly at cube seams.
 
+    Returns a list of ``(face, [(x, y), ...])`` runs with x, y in [-1, 1]
+    (matching :meth:`qlsc.QLSC.xy2ang`).
+    """
     runs: list[tuple[int, list[tuple[float, float]]]] = []
-    current_face = None
+    current_face: int | None = None
     current_run: list[tuple[float, float]] = []
-    for r, d in zip(ra, dec):
-        result = q.ang2ipix_xy(ra=float(r), dec=float(d))
-        f = result["facenum"]
-        # Rescale from ang2ipix_xy's [-0.5, +0.5] to xy2ang's [-1, +1].
-        x = result["x"] * 2.0
-        y = result["y"] * 2.0
-        if f != current_face:
-            if current_run:
-                runs.append((current_face, current_run))
+    prev_lon: float | None = None
+    prev_lat: float | None = None
+
+    for lon, lat in coords:
+        lon = float(lon)
+        lat = float(lat)
+        f, x, y = _project_one(q, lon, lat)
+        if current_face is None:
             current_face = f
             current_run = [(x, y)]
-        else:
+        elif f == current_face:
             current_run.append((x, y))
+        else:
+            # Face change — find boundary so both runs reach the seam.
+            end_a, start_b = _bisect_face_boundary(
+                q, prev_lon, prev_lat, current_face, lon, lat, f
+            )
+            current_run.append(end_a)
+            runs.append((current_face, current_run))
+            current_face = f
+            current_run = [start_b, (x, y)]
+        prev_lon, prev_lat = lon, lat
+
     if current_run:
         runs.append((current_face, current_run))
     return runs
@@ -401,6 +470,7 @@ def build_cubemap(
     style: Style | None = None,
     feature_resolution: str = "110m",
     eclipse_path: dict | None = None,
+    eclipse_full: bool = False,
     write_faces: bool = True,
     write_cross: bool = True,
     formats: Sequence[str] = ("png", "svg"),
@@ -415,7 +485,11 @@ def build_cubemap(
 
     bg_w = background_width or max(4096, resolution * 4)
     bg = render_background(
-        bg_w, style, feature_resolution=feature_resolution, eclipse_path=eclipse_path
+        bg_w,
+        style,
+        feature_resolution=feature_resolution,
+        eclipse_path=eclipse_path,
+        eclipse_full=eclipse_full,
     )
 
     face_images: dict[int, Image.Image] = {}
@@ -455,83 +529,297 @@ def build_cubemap(
 
 
 # ---------------------------------------------------------------------------
+# Eclipse overlay on an already-rendered cubemap
+# ---------------------------------------------------------------------------
+def _render_eclipse_overlay(
+    width: int,
+    eclipse_paths: Sequence[dict],
+    style: Style,
+    eclipse_full: bool = False,
+) -> np.ndarray:
+    """Render a transparent RGBA equirectangular raster with all eclipse paths baked in."""
+    height = width // 2
+    dpi = 100
+    fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi)
+    fig.patch.set_alpha(0)
+    ax = fig.add_axes([0, 0, 1, 1], projection=ccrs.PlateCarree())
+    ax.set_global()
+    ax.set_xlim(-180, 180)
+    ax.set_ylim(-90, 90)
+    ax.set_axis_off()
+    ax.patch.set_alpha(0)
+    for ep in eclipse_paths:
+        _add_eclipse_features(ax, ep, style, include_all=eclipse_full)
+    fig.canvas.draw()
+    arr = np.asarray(fig.canvas.buffer_rgba()).copy()  # HxWx4
+    plt.close(fig)
+    return arr
+
+
+def _sample_background_rgba(bg: np.ndarray, ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
+    h, w = bg.shape[:2]
+    lon = np.where(ra > 180.0, ra - 360.0, ra)
+    px = (lon + 180.0) / 360.0 * (w - 1)
+    py = (90.0 - dec) / 180.0 * (h - 1)
+    out = np.zeros(ra.shape + (bg.shape[-1],), dtype=np.uint8)
+    for c in range(bg.shape[-1]):
+        out[..., c] = map_coordinates(
+            bg[..., c].astype(np.float32), [py, px], order=1, mode="wrap"
+        ).astype(np.uint8)
+    return out
+
+
+def _load_eclipse_dirs(eclipse_dirs: Sequence[str | Path]) -> list[dict]:
+    out: list[dict] = []
+    for ed in eclipse_dirs:
+        ed = Path(ed)
+        pj = ed / "path.json"
+        if not pj.exists():
+            raise FileNotFoundError(f"No path.json in {ed}")
+        with open(pj) as f:
+            out.append(json.load(f))
+    return out
+
+
+def overlay_eclipses(
+    cubemap_dir: str | Path,
+    eclipse_dirs: Sequence[str | Path],
+    out_dir: str | Path,
+    style: Style | None = None,
+    background_width: int = 4096,
+    depth: int = 30,
+    write_faces: bool = True,
+    write_cross: bool = True,
+    formats: Sequence[str] = ("png", "svg"),
+    eclipse_full: bool = False,
+) -> dict[str, Path]:
+    """Composite one or more eclipse paths onto an already-rendered cubemap.
+
+    Loads whichever face PNGs exist under ``cubemap_dir/faces/face_{0..5}.png``
+    (missing faces are silently skipped), rasterises a single equirectangular
+    RGBA overlay containing every eclipse's features, samples it per face using
+    the same QLSC sampling pipeline that produced the map, alpha-composites it
+    onto the loaded face, and writes updated faces plus a re-composed cross
+    layout to ``out_dir``. The base map is not recomputed. Setting
+    ``eclipse_full=True`` draws all 12 features instead of only totality. The
+    cross layout is only written if all 6 faces were present.
+    """
+    style = style or Style()
+    cubemap_dir = Path(cubemap_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    face_paths = {f: cubemap_dir / "faces" / f"face_{f}.png" for f in ALL_FACES}
+    face_paths = {f: p for f, p in face_paths.items() if p.exists()}
+    if not face_paths:
+        raise FileNotFoundError(
+            f"No face PNGs found under {cubemap_dir / 'faces'} (expected face_0.png .. face_5.png)"
+        )
+
+    face_images: dict[int, Image.Image] = {
+        f: Image.open(p).convert("RGBA") for f, p in face_paths.items()
+    }
+    first = next(iter(face_images.values()))
+    size = first.size
+    if size[0] != size[1] or any(img.size != size for img in face_images.values()):
+        raise ValueError(
+            f"All face images must be square and same size; got {[img.size for img in face_images.values()]}"
+        )
+    resolution = size[0]
+
+    eclipse_paths = _load_eclipse_dirs(eclipse_dirs)
+    if not eclipse_paths:
+        raise ValueError("No eclipse directories provided")
+
+    q = QLSC(depth=depth)
+    overlay = _render_eclipse_overlay(
+        background_width, eclipse_paths, style, eclipse_full=eclipse_full
+    )
+
+    for face in face_images:
+        ra, dec = face_xy_grid(face, resolution, q)
+        overlay_face = _sample_background_rgba(overlay, ra, dec)
+        overlay_img = Image.fromarray(overlay_face, mode="RGBA")
+        face_images[face].alpha_composite(overlay_img)
+
+    final: dict[int, Image.Image] = {f: img.convert("RGB") for f, img in face_images.items()}
+
+    produced: dict[str, Path] = {}
+
+    if write_faces:
+        faces_dir = out_dir / "faces"
+        faces_dir.mkdir(exist_ok=True)
+        for face, img in final.items():
+            if "png" in formats:
+                p = faces_dir / f"face_{face}.png"
+                img.save(p, optimize=True)
+                produced[f"face_{face}.png"] = p
+            if "svg" in formats:
+                p = faces_dir / f"face_{face}.svg"
+                save_raster_svg(img, p, title=f"QLSC face {face}")
+                produced[f"face_{face}.svg"] = p
+
+    have_all = set(final) == set(ALL_FACES)
+    if write_cross and have_all:
+        cross = compose_cross(final, resolution, background=style.background_color)
+        if "png" in formats:
+            p = out_dir / "cubemap_cross.png"
+            cross.save(p, optimize=True)
+            produced["cubemap_cross.png"] = p
+        if "svg" in formats:
+            p = out_dir / "cubemap_cross.svg"
+            save_raster_svg(cross, p, title="QLSC cubemap (cross layout)")
+            produced["cubemap_cross.svg"] = p
+
+    return produced
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+def _add_style_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--land", default="#c8b98e", help="Land color (#rrggbb)")
+    p.add_argument("--ocean", default="#a4c4dd", help="Ocean color (#rrggbb)")
+    p.add_argument("--coast", default="#5a4d2e", help="Coastline color")
+    p.add_argument("--eclipse-fill", default="#00000088", help="Eclipse fill color")
+    p.add_argument("--eclipse-outline", default="#000000", help="Eclipse outline color")
+    p.add_argument(
+        "--formats", default="png", help="Comma-separated output formats (png,svg)"
+    )
+    p.add_argument("--no-faces", action="store_true", help="Skip individual face outputs")
+    p.add_argument("--no-cross", action="store_true", help="Skip combined cross output")
+    p.add_argument("--depth", type=int, default=30, help="QLSC depth (1-30)")
+
+
+def _style_from_args(args) -> Style:
+    return Style(
+        land=args.land,
+        ocean=args.ocean,
+        coast=args.coast,
+        borders=getattr(args, "borders", False),
+        rivers=getattr(args, "rivers", False),
+        lakes=not getattr(args, "no_lakes", False),
+        graticule=getattr(args, "graticule", False),
+        graticule_step=getattr(args, "graticule_step", 15.0),
+        eclipse_fill=args.eclipse_fill,
+        eclipse_outline=args.eclipse_outline,
+    )
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Render the Earth as a QLSC cubemap (PNG + raster-in-SVG)."
     )
-    p.add_argument("-o", "--out-dir", default="./out", help="Output directory")
-    p.add_argument("-r", "--resolution", type=int, default=1024, help="Pixels per face edge")
-    p.add_argument(
+    sub = p.add_subparsers(dest="command")
+
+    r = sub.add_parser("render", help="Render a cubemap from scratch (default command)")
+    r.add_argument("-o", "--out-dir", default="./out", help="Output directory")
+    r.add_argument("-r", "--resolution", type=int, default=1024, help="Pixels per face edge")
+    r.add_argument(
         "--bg-width",
         type=int,
         default=None,
         help="Background equirectangular width (default: max(4096, 4*resolution))",
     )
-    p.add_argument(
+    r.add_argument(
         "--feature-res",
         choices=("10m", "50m", "110m"),
         default="110m",
         help="Natural Earth feature resolution",
     )
-    p.add_argument("--no-faces", action="store_true", help="Skip individual face outputs")
-    p.add_argument("--no-cross", action="store_true", help="Skip combined cross output")
-    p.add_argument(
-        "--formats",
-        default="png,svg",
-        help="Comma-separated output formats (png,svg)",
-    )
-    p.add_argument("--graticule", action="store_true", help="Draw RA/Dec graticule")
-    p.add_argument(
+    r.add_argument("--graticule", action="store_true", help="Draw RA/Dec graticule")
+    r.add_argument(
         "--graticule-step", type=float, default=15.0, help="Graticule step (degrees)"
     )
-    p.add_argument("--borders", action="store_true", help="Draw country borders")
-    p.add_argument("--rivers", action="store_true", help="Draw rivers")
-    p.add_argument("--no-lakes", action="store_true", help="Omit lakes")
-    p.add_argument(
+    r.add_argument("--borders", action="store_true", help="Draw country borders")
+    r.add_argument("--rivers", action="store_true", help="Draw rivers")
+    r.add_argument("--no-lakes", action="store_true", help="Omit lakes")
+    r.add_argument(
         "--eclipse",
+        action="append",
         default=None,
-        help="Path to eclipse path.json to overlay (Path of totality only)",
+        help="Eclipse folder (containing path.json) to overlay. May be given multiple times.",
     )
-    p.add_argument("--land", default="#c8b98e", help="Land color (#rrggbb)")
-    p.add_argument("--ocean", default="#a4c4dd", help="Ocean color (#rrggbb)")
-    p.add_argument("--coast", default="#5a4d2e", help="Coastline color")
-    p.add_argument("--eclipse-fill", default="#00000088", help="Eclipse fill color")
-    p.add_argument("--depth", type=int, default=30, help="QLSC depth (1-30)")
-    return p.parse_args(argv)
+    r.add_argument(
+        "--eclipse-full",
+        action="store_true",
+        help="Draw all 12 eclipse features (magnitude lines, partial limits, central path) instead of only totality.",
+    )
+    _add_style_args(r)
+
+    o = sub.add_parser(
+        "overlay", help="Overlay one or more eclipses onto an existing cubemap"
+    )
+    o.add_argument("--input", required=True, help="Existing cubemap directory (with faces/)")
+    o.add_argument(
+        "eclipses",
+        nargs="+",
+        help="One or more eclipse folders (each containing path.json)",
+    )
+    o.add_argument("-o", "--out-dir", required=True, help="Output directory")
+    o.add_argument(
+        "--bg-width", type=int, default=4096, help="Eclipse overlay equirectangular width"
+    )
+    o.add_argument(
+        "--eclipse-full",
+        action="store_true",
+        help="Draw all 12 eclipse features instead of only totality.",
+    )
+    _add_style_args(o)
+
+    args = p.parse_args(argv)
+    if args.command is None:
+        # Backwards-compat: default to 'render' with no args → show help
+        p.print_help()
+        raise SystemExit(0)
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     formats = tuple(s.strip() for s in args.formats.split(",") if s.strip())
-    style = Style(
-        land=args.land,
-        ocean=args.ocean,
-        coast=args.coast,
-        borders=args.borders,
-        rivers=args.rivers,
-        lakes=not args.no_lakes,
-        graticule=args.graticule,
-        graticule_step=args.graticule_step,
-        eclipse_fill=args.eclipse_fill,
-    )
-    eclipse_path = None
-    if args.eclipse:
-        with open(args.eclipse) as f:
-            eclipse_path = json.load(f)
-    produced = build_cubemap(
-        out_dir=Path(args.out_dir),
-        resolution=args.resolution,
-        style=style,
-        feature_resolution=args.feature_res,
-        eclipse_path=eclipse_path,
-        write_faces=not args.no_faces,
-        write_cross=not args.no_cross,
-        formats=formats,
-        background_width=args.bg_width,
-        depth=args.depth,
-    )
+    style = _style_from_args(args)
+
+    if args.command == "render":
+        eclipse_path = None
+        if args.eclipse:
+            # accept either a folder containing path.json or a path.json file directly
+            paths = [Path(e) for e in args.eclipse]
+            json_files = [p / "path.json" if p.is_dir() else p for p in paths]
+            # render pipeline accepts one dict; if multiple, merge their features
+            merged = {"type": "FeatureCollection", "features": []}
+            for jf in json_files:
+                with open(jf) as f:
+                    d = json.load(f)
+                merged["features"].extend(d.get("features", []))
+            eclipse_path = merged
+        produced = build_cubemap(
+            out_dir=Path(args.out_dir),
+            resolution=args.resolution,
+            style=style,
+            feature_resolution=args.feature_res,
+            eclipse_path=eclipse_path,
+            eclipse_full=args.eclipse_full,
+            write_faces=not args.no_faces,
+            write_cross=not args.no_cross,
+            formats=formats,
+            background_width=args.bg_width,
+            depth=args.depth,
+        )
+    else:  # overlay
+        produced = overlay_eclipses(
+            cubemap_dir=Path(args.input),
+            eclipse_dirs=[Path(e) for e in args.eclipses],
+            out_dir=Path(args.out_dir),
+            style=style,
+            background_width=args.bg_width,
+            depth=args.depth,
+            write_faces=not args.no_faces,
+            write_cross=not args.no_cross,
+            formats=formats,
+            eclipse_full=args.eclipse_full,
+        )
+
     for name, path in produced.items():
         print(f"wrote {path}")
 
